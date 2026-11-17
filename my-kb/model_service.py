@@ -34,6 +34,7 @@ os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
+import hashlib
 import json
 import contextlib
 import threading
@@ -57,6 +58,21 @@ _infer_lock = threading.Lock()  # torch 推理串行化（GPU 本就串行，避
 # "同文件并发写串行化为后写者整版覆盖"角色；add+prune 的原子性与写序由本锁保证，
 # _infer_lock 退回纯推理串行化本职。锁序恒为 _write_lock → _infer_lock（无反序路径）。
 _write_lock = threading.Lock()
+
+# B2'（2026-11-17 第三步，MiMo r3 定稿）：块级复用辅助
+_EMB_DIM = 1024  # Qwen3-Embedding-0.6B 输出维度；换模型由 emb_model 指纹门 fail-closed
+                 # 兜住，此常量仅作同代脏向量的二道保险丝
+
+
+def _chunk_hash(text):
+    """复用键=块文本 sha256（分块只吃剥离 frontmatter 的 body，updated-only 重存
+    天然全命中——MiMo r3 b 实证，无需文档级排除 updated 的复杂化）。"""
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+
+
+def _as_list(vec):
+    # chroma get 返回 numpy 数组、新嵌入是 list——upsert 前归一防 dtype 混用（MiMo r3 e-3）
+    return vec.tolist() if hasattr(vec, "tolist") else list(vec)
 
 
 def _gpu_watermark():
@@ -528,6 +544,12 @@ class _Handler(BaseHTTPRequestHandler):
                         return
                     texts = [str(d.get("page_content", "")) for d in docs_in]
                     metas = [d.get("metadata") or {} for d in docs_in]
+                    # B2' 代际指纹（MiMo r3 e-2）：服务端单点盖章，所有 add 路径（含无
+                    # ids 老客户端）都盖。复用门 fail-closed 前提：指纹缺失/不匹配一律当
+                    # miss 全量重嵌——换嵌入模型（哪怕同维，bge→Qwen3 1024 维即史实）
+                    # 不静默混代；换模型后每源首写自愈并盖新章
+                    for m in metas:
+                        m["emb_model"] = MODEL_NAME
                     # S4 幂等：客户端传确定性 uuid5 ids（source+序号）；add_texts 三分支
                     # 实为 collection.upsert（同号覆写），重试幂等天然成立
                     ids = [str(i) for i in payload.get("ids", []) if i]
@@ -540,37 +562,74 @@ class _Handler(BaseHTTPRequestHandler):
                     wm = _gpu_watermark()
                     t_wl0 = time.perf_counter()
                     t_wait = t_embed = t_add = t_pget = t_pdel = 0.0
+                    reused = -1  # -1=无复用通道（多源/无 ids 老客户端），perf 行不打复用
                     with _write_lock:
                         t_wwait = time.perf_counter() - t_wl0
                         if ids and len(ids) == len(texts):
-                            # B1（2026-11-09 第二步）：嵌入仍走 _infer_lock（torch 推理串行化
-                            # 不变量），chroma 写 IO 挪出推理锁（实测占写耗时 ~90%，原样锁内
-                            # 则整段写期间所有检索排队）；写-写互斥由外层 _write_lock 提供，
-                            # add+prune 原子（"后写者整版覆盖"语义保持）。add_texts 拆两步：
-                            # embed_documents + _collection.upsert（langchain_chroma 无
-                            # add_embeddings 公开面；本项目 metadata 全字符串标量，跳过
-                            # add_texts 格式检查风险可忽略——MiMo r1 已核）。S4 幂等不变。
+                            # B2'（MiMo r3 c/e-1）：嵌入前一次 get 取旧块（embeddings+
+                            # documents+metadatas），同时产出复用映射与 prune 基线——顶替
+                            # 原 upsert 后的 prune_get，写锁内无交错，集合严格等价
+                            # （stale = 旧ids − 新ids）。多源写跳过复用与 prune（单源守卫
+                            # 同风格，零新逻辑）
+                            old_ids = set()
+                            old_map = {}
+                            if len(srcs) == 1:
+                                src = next(iter(srcs))
+                                t_g0 = time.perf_counter()
+                                got = store.get(where={"source": src}, include=[
+                                    "embeddings", "documents", "metadatas"])
+                                t_pget = time.perf_counter() - t_g0
+                                old_ids = set(got.get("ids", []))
+                                # chroma 无命中时 embeddings 返回空 numpy 数组而非
+                                # None——`or []` 触发 ndarray 布尔歧义，须显式判 None
+                                _emb_rows = got.get("embeddings")
+                                if _emb_rows is None:
+                                    _emb_rows = []
+                                for otext, oemb, ometa in zip(
+                                        got.get("documents") or [],
+                                        _emb_rows,
+                                        got.get("metadatas") or []):
+                                    # fail-closed：指纹不匹配或向量异常（维度保险丝）不当复用
+                                    if (ometa or {}).get("emb_model") != MODEL_NAME:
+                                        continue
+                                    if oemb is None or len(oemb) != _EMB_DIM:
+                                        continue
+                                    old_map[_chunk_hash(otext)] = oemb
+                            # 分流：哈希命中复用旧向量零 GPU，miss 才进推理锁批 8 嵌入。
+                            # 嵌入是文本纯函数 + 同代指纹门，复用即正确（MiMo r3 c）
+                            hs = [_chunk_hash(t) for t in texts]
+                            miss = [i for i in range(len(texts)) if hs[i] not in old_map]
+                            reused = len(texts) - len(miss)
+                            embs = [None] * len(texts)
                             t_il0 = time.perf_counter()
-                            with _infer_lock:
+                            if miss:
+                                # B1（2026-11-09 第二步）：嵌入仍走 _infer_lock（torch 推理
+                                # 串行化不变量），chroma 写出推理锁；写-写互斥由外层
+                                # _write_lock 提供，add+prune 原子。S4 幂等不变。
+                                with _infer_lock:
+                                    t_wait = time.perf_counter() - t_il0
+                                    t_e0 = time.perf_counter()
+                                    # 批 32→8（21.11 缓解①）：小批缩激活足迹防 sysmem 回退
+                                    for j in range(0, len(miss), 8):
+                                        batch = miss[j:j + 8]
+                                        vecs = _embeddings_model.embed_documents(
+                                            [texts[i] for i in batch])
+                                        for i, v in zip(batch, vecs):
+                                            embs[i] = v
+                                    t_embed = time.perf_counter() - t_e0
+                                _gpu_free_cache()  # 大写后释放缓存块降水位（缓解②）
+                            else:
                                 t_wait = time.perf_counter() - t_il0
-                                t_e0 = time.perf_counter()
-                                # 批 32→8（21.11 缓解①）：小批缩激活足迹防 sysmem 回退
-                                embs = []
-                                for i in range(0, len(texts), 8):
-                                    embs.extend(_embeddings_model.embed_documents(texts[i:i + 8]))
-                                t_embed = time.perf_counter() - t_e0
-                            _gpu_free_cache()  # 大写后释放缓存块降水位（缓解②，写锁内无读者竞争）
+                            for i in range(len(texts)):
+                                if embs[i] is None:
+                                    # 命中块回填旧向量（np→list 归一，MiMo r3 e-3）
+                                    embs[i] = _as_list(old_map[hs[i]])
                             t_a0 = time.perf_counter()
                             store._collection.upsert(ids=ids, embeddings=embs,
                                                      documents=texts, metadatas=metas)
                             t_add = time.perf_counter() - t_a0
-                            if len(srcs) == 1:
-                                src = srcs.pop()
-                                # prune ids-only（第一步）：include 只留 metadatas，ids 恒返回
-                                t_g0 = time.perf_counter()
-                                got = store.get(where={"source": src}, include=["metadatas"])
-                                t_pget = time.perf_counter() - t_g0
-                                stale = [i for i in got.get("ids", []) if i not in set(ids)]
+                            if old_ids:
+                                stale = [i for i in old_ids if i not in set(ids)]
                                 if stale:
                                     t_d0 = time.perf_counter()
                                     store.delete(ids=stale)
@@ -587,9 +646,10 @@ class _Handler(BaseHTTPRequestHandler):
                                 t_add = time.perf_counter() - t_a0
                     if pruned:
                         log(f"[model-service] add-then-prune 剪除 {pruned} 旧块 (source={src})")
-                    # A 埋点（第一步）+ B1 分相 + 21.11 水位（请求起点读数，回退归因用）
+                    # A 埋点（第一步）+ B1 分相 + 21.11 水位 + B2' 复用率（k/n，miss=进 GPU 块数）
+                    _reuse = f" 复用={reused}/{len(texts)}" if reused >= 0 else ""
                     log(f"[perf] /vector_write caller={payload.get('caller', 'unknown')} kb={kb_id} "
-                        f"n={len(texts)} 水位={wm} 开库={t_open * 1000:.0f}ms 等写锁={t_wwait * 1000:.0f}ms "
+                        f"n={len(texts)}{_reuse} 水位={wm} 开库={t_open * 1000:.0f}ms 等写锁={t_wwait * 1000:.0f}ms "
                         f"等锁={t_wait * 1000:.0f}ms 嵌入={t_embed * 1000:.0f}ms "
                         f"upsert={t_add * 1000:.0f}ms prune_get={t_pget * 1000:.0f}ms "
                         f"prune_del={t_pdel * 1000:.0f}ms pruned={pruned}")
