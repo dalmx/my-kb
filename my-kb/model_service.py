@@ -18,7 +18,7 @@ bge-large + bge-reranker 加载进 GPU（单进程 ~2.6GB 显存），多会话�
     POST /vector_write {"kb_id","action":"add"/"delete",...} → 写 chroma 并失效 BM25 缓存
     POST /bm25         {"kb_id","query","k"} → {"docs": [{content, metadata}, ...]}
 - 2026-08-31 向量检索上移：chroma 实例与 BM25 索引收敛到本服务单进程持有
-  （此前每个会话进程 import langchain_chroma，DLP 拦 DLL 冷启动实测 179s 顶满
+  （此前每个会话进程 import langchain_chroma，安全软件拦 DLL 冷启动实测 179s 顶满
   180s 客户端超时；上移后服务常驻导入一次，会话进程零 chroma/torch 导入，
   同时消除多进程并发开同一 chroma 的锁竞争）。chroma 打开失败不致命：
   /vector_* /bm25 返回 503，客户端自动回退本地慢路径（即旧行为）。
@@ -259,7 +259,7 @@ def _open_store(kb_id, collection="main"):
 
     collection="main"：默认 collection（langchain 默认名，存量向量都在此，不可改名）；
     collection="sections"：H2 章节级粗索引，同一 persist 目录下的 <kb>_sections collection。
-    导入失败（DLP 拦 DLL 等）标记粘性失败，后续 /vector_* 快速 503，
+    导入失败（安全软件拦 DLL 等）标记粘性失败，后续 /vector_* 快速 503，
     客户端回退本地路径；重启服务可重试。
     """
     global _chroma_import_ok
