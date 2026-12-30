@@ -129,15 +129,20 @@ async def list_tools():
         Tool(
             name="get_outline",
             description=(
-                "展开指定文档的章节目录（h1/h2/h3 标题树 + 摘要），文档结构寻址用。"
+                "展开指定文档的章节目录（标题树 + 摘要），文档结构寻址用。"
+                "默认只展开到 ## 级章节（巨文档省 9 成 token）；需要 ### 子节标题时传 depth=3；"
+                "标题过多的文档可传 keyword 只看含关键词的标题（超 max_headings 会截断并提示）。"
                 "低置信兜底的 coarse-to-fine：list_sources 找到对题文件名后，"
-                "用本工具展开目录定位具体章节，再按章节标题反写查询（含章节专有名词）重新检索，"
+                "用本工具展开目录定位具体章节，再按章节标题反写查询（含专有名词）重新检索，"
                 "或 get_source 读全文直取该节。跨所有库定位文件。"
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "source": {"type": "string", "description": "文档文件名（可不含 .md 后缀）"}
+                    "source": {"type": "string", "description": "文档文件名（可不含 .md 后缀）"},
+                    "depth": {"type": "integer", "description": "标题层级 1~3，默认 2（## 及以上）"},
+                    "keyword": {"type": "string", "description": "只返回标题含该关键词的条目（不分大小写）"},
+                    "max_headings": {"type": "integer", "description": "最多返回的标题条数，默认 150（大于 150 视为要完整目录，解除 8KB 上限）"}
                 },
                 "required": ["source"]
             }
@@ -576,7 +581,9 @@ async def call_tool(name: str, arguments: dict):
                 return [TextContent(type="text", text="错误: source 文件名不能为空")]
             if not is_safe_filename(source):
                 return [TextContent(type="text", text="错误: 文件名包含非法字符")]
-            result_text = _build_outline(source)
+            result_text = _build_outline(source, depth=arguments.get("depth", 2),
+                                         keyword=arguments.get("keyword"),
+                                         max_headings=arguments.get("max_headings", 150))
             return [TextContent(type="text", text=result_text)]
 
         # ── 引用图导航（Agentic RAG 多跳检索入口）──

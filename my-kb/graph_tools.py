@@ -264,8 +264,17 @@ def get_orphans(kb_id):
 
 # ============ 文档目录展开（结构寻址兜底层） ============
 
-def build_outline(source):
-    """展开指定文档的章节目录（h1/h2/h3 标题树 + 摘要）。返回格式化文本。
+_OUTLINE_BYTE_BUDGET = 8192  # 目录树正文字节上限（T1 瘦身：单次 get_outline 至多约 4k token）
+
+
+def build_outline(source, depth=2, keyword=None, max_headings=150):
+    """展开指定文档的章节目录（标题树 + 摘要）。返回格式化文本。
+
+    2026-12-30 瘦身（T1）：全库目录 p50 仅 247 字，肥的是 7 篇巨文档（表结构台账
+    ~1000 个标题、95% 是 ### 字段级小节，单次目录 2.5~3.5 万字，get_outline 占当日
+    KB 工具输出 1/3）。depth 默认 2（只到 ## 章节，传 3 还原旧的 h1/h2/h3 全展开）；
+    keyword 只留标题含关键词的条目；max_headings 截断巨文档（骨架暂存册 714 个 ## 标题）
+    并提示改用 keyword。
 
     低置信兜底的 coarse-to-fine 寻址：list_sources 找到对题文件名后，
     用本函数展开目录定位具体章节，再按章节标题反写查询或 get_source 直取该节。
@@ -319,6 +328,15 @@ def build_outline(source):
         if m:
             headings.append((len(m.group(1)), m.group(2)))
 
+    n_all = len(headings)
+    depth = depth if depth in (1, 2, 3) else 2
+    if keyword:
+        kw = str(keyword).lower()
+        headings = [(l, t) for l, t in headings if kw in t.lower()]
+    headings = [(l, t) for l, t in headings if l <= depth]
+    if not isinstance(max_headings, int) or max_headings < 1:
+        max_headings = 150
+
     lines = [f"文档目录: {source} (库 {target_kb})"]
     meta_parts = [f"标题: {fm.get('title') or source}"]
     for k in ("category", "module"):
@@ -332,16 +350,33 @@ def build_outline(source):
     if summary:
         lines.append(f"摘要: {summary}")
 
-    lines.append(f"\n章节树 ({len(headings)} 个标题):")
+    scope = (f"{len(headings)} 个标题" if len(headings) == n_all else
+             f"{len(headings)} 个标题，全文档 {n_all} 个，已按 depth={depth}{'/keyword' if keyword else ''} 筛选")
+    lines.append(f"\n章节树 ({scope}):")
     if headings:
-        for level, text in headings:
-            lines.append(f"{'  ' * (level - 1)}- {'#' * level} {text}")
+        # 默认套条数+字节双上限；显式要多于默认条数 = 要完整目录，解除字节上限
+        budget = _OUTLINE_BYTE_BUDGET if max_headings <= 150 else None
+        shown, used = 0, 0
+        for level, text in headings[:max_headings]:
+            row = f"{'  ' * (level - 1)}- {'#' * level} {text}"
+            used += len(row.encode("utf-8"))
+            if budget is not None and used > budget:  # 长标题文档（待办台账每条 ~180B）按条数限不住
+                break
+            lines.append(row)
+            shown += 1
+        if shown < len(headings):
+            cap = f"{max_headings} 条" + (f" / {budget // 1024}KB" if budget else "")
+            lines.append(f"  …另有 {len(headings) - shown} 个标题未显示（上限 {cap}），"
+                         "请用 keyword 只看含关键词的标题")
+    elif n_all:
+        lines.append(f"  （{n_all} 个标题均不在 depth={depth}{'/keyword' if keyword else ''} 范围内，"
+                     "传 depth=3 或去掉 keyword 重查）")
     else:
         lines.append("  （无标题层级——短文或非结构化文档，请用 get_source 读全文）")
 
     lines.append(
         "\n使用建议: 对题章节 → 按该章节标题（含专有名词）反写查询再 search 一次，"
-        "或 get_source 读全文定位该节。")
+        "或 get_source 读全文定位该节；需要 ### 子节标题时传 depth=3。")
     return "\n".join(lines)
 
 

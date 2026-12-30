@@ -36,6 +36,8 @@ os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 import hashlib
 import json
+import os
+import pickle
 import contextlib
 import threading
 import time
@@ -104,6 +106,8 @@ _store_open_lock = threading.RLock()     # 串行化 chroma 打开/BM25 重建
 _bm25_retrievers = {}   # {kb_id: BM25Retriever}（vector_write 后失效重建）
 _bm25_gen = {}          # {kb_id: int} 写入代际（S1：构建期间有写则丢弃重建，防陈旧索引）
 _chroma_import_ok = None  # None=未试 True/False=导入结果（失败则 /vector_* 持续 503）
+_bm25_build_lock = threading.Lock()  # S1 single-flight：并发缓存未命中只放一个构建者（此前预热线程与首查双构建各 ~63s）
+_bm25_tokens = {}       # {kb_id: {chunk_id: (文本哈希, 分词串)}} 分词缓存，命中零分词（S1）
 
 
 def _invalidate_bm25(kb_id):
@@ -317,8 +321,83 @@ def _jieba_tokenize(text):
     return [w for w in jieba.lcut(text) if w.strip()]
 
 
+_BM25_TOKEN_SEP = "\x00"  # 分词缓存串的分隔符（jieba 词元不含 NUL）
+
+
+def _bm25_tokens_for(kb_id, pairs):
+    """S1 分词缓存（2026-12-30）：{chunk_id: (文本哈希, 分词串)}，命中零分词。
+
+    P0 实测建索引 35s 里 jieba 分词占 ~96%、BM25Okapi 构造仅 ~1.4s——按块缓存后
+    写后重建只对新增/改动块分词。键用 chunk_id + 文本哈希双校验（同位置改文本
+    id 不变，靠哈希识别），任何绕过本进程的写入最多造成 miss 重分，不会用错旧分词。
+    顺带剔除已删块的旧条目。
+    """
+    cache = _bm25_tokens.setdefault(kb_id, {})
+    fresh, tokens, misses = {}, [], 0
+    t0 = time.perf_counter()
+    for cid, text, _ in pairs:
+        h = hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
+        hit = cache.get(cid)
+        if hit and hit[0] == h:
+            tok = hit[1].split(_BM25_TOKEN_SEP) if hit[1] else []
+        else:
+            tok = _jieba_tokenize(text)
+            misses += 1
+            hit = (h, _BM25_TOKEN_SEP.join(tok))
+        fresh[cid] = hit
+        tokens.append(tok)
+    _bm25_tokens[kb_id] = fresh
+    return tokens, misses, time.perf_counter() - t0
+
+
+def _bm25_tokens_path(kb_id):
+    return kb_vectordb_path(kb_id) / "bm25_tokens.pkl"  # vectordb 目录已 gitignore
+
+
+def _load_bm25_tokens(kb_id):
+    """进程内首次构建时从磁盘加载分词缓存（冷启动免 ~35s 全量分词）；损坏/缺失则空缓存。"""
+    if kb_id in _bm25_tokens:
+        return
+    _bm25_tokens[kb_id] = {}
+    p = _bm25_tokens_path(kb_id)
+    if not p.exists():
+        return
+    try:
+        with open(p, "rb") as f:
+            data = pickle.load(f)
+        if isinstance(data, dict):
+            _bm25_tokens[kb_id] = data
+            log(f"[model-service] BM25 分词缓存已加载: {kb_id} ({len(data)} 块)")
+    except Exception as e:
+        log(f"[model-service] BM25 分词缓存加载失败（忽略，全量分词）: {e}")
+
+
+def _save_bm25_tokens(kb_id, misses):
+    """有新分词才落盘（原子替换）；失败只记日志，不影响检索。"""
+    if not misses:
+        return
+    p = _bm25_tokens_path(kb_id)
+    try:
+        tmp = p.with_name(p.name + ".tmp")
+        with open(tmp, "wb") as f:
+            pickle.dump(_bm25_tokens.get(kb_id, {}), f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, p)
+    except Exception as e:
+        log(f"[model-service] BM25 分词缓存落盘失败（忽略）: {e}")
+
+
 def _get_bm25(kb_id):
-    """获取服务端 BM25 索引（从 chroma 全量拉取构建，vector_write 后失效重建）。
+    """获取服务端 BM25 索引：缓存命中即返回；未命中 single-flight 交给 _build_bm25。"""
+    if kb_id in _bm25_retrievers:
+        return _bm25_retrievers[kb_id]
+    with _bm25_build_lock:  # 并发未命中只放一个构建者，其余等它落缓存（S1）
+        if kb_id in _bm25_retrievers:
+            return _bm25_retrievers[kb_id]
+        return _build_bm25(kb_id)
+
+
+def _build_bm25(kb_id):
+    """从 chroma 全量拉取构建 BM25 索引（vector_write 后失效重建）。
 
     与 bm25_manager._build_bm25_for_kb 同构；此处不能复用 bm25_manager（它
     import models 会在服务进程内再开一份 chroma）。
@@ -327,58 +406,78 @@ def _get_bm25(kb_id):
     2026-11-09 BM25 出锁（性能治理第一步）：jieba 分词/建索引（~4s 大头）挪出
     _store_open_lock，"gen 检查+落缓存"留在小临界区与 _invalidate_bm25 互斥——
     护栏从冗余保险变承重结构，末段这两步若也出锁会自造"旧索引在 pop 后落缓存"
-    的永久陈旧事故。重试 2→3：持续写入期减少假降级。并发重复构建 benign
-    （两个等新鲜度 retriever 先后落缓存，后者覆盖前者）。
+    的永久陈旧事故。重试 2→3：持续写入期减少假降级。
+    2026-12-30 S1/S2：_get_bm25 以 _bm25_build_lock single-flight，并发未命中不再
+    重复构建（实测预热线程与首查双构建各 ~63s）；分词结果按块缓存
+    （_bm25_tokens_for，建索引 35s 里分词占 ~96%），只对新增/改动块分词；
+    失败路径不再缓存 None（此前一次瞬时失败即粘性关闭到下次写入），仅空库判定缓存 None。
     """
     if kb_id in _bm25_retrievers:
         return _bm25_retrievers[kb_id]
-    retriever = None
     docs = []
+    misses = 0
+    t_begin = time.perf_counter()  # P0 分段计时（2026-12-30）：等锁/快照/分词/建索引逐次入账
+    _load_bm25_tokens(kb_id)       # S1：分词缓存（磁盘→内存），冷启动免全量分词
     for _attempt in range(3):
+        t_a = time.perf_counter()
         with _store_open_lock:
+            t_lock = time.perf_counter() - t_a
             if kb_id in _bm25_retrievers:
                 return _bm25_retrievers[kb_id]
             store = _open_store(kb_id)  # RLock 可重入（B1 修复）
             if store is None:
-                _bm25_retrievers[kb_id] = None
-                return None
+                return None  # S2：不缓存 None，下次请求再试（此前粘性关闭到下次写入）
             try:
                 gen_before = _bm25_gen.get(kb_id, 0)
+                t_s = time.perf_counter()
                 results = store.get()
+                t_snap = time.perf_counter() - t_s
             except Exception as e:
-                log(f"[model-service] BM25 快照拉取失败（该库 BM25 通道降级）: {e}")
-                _bm25_retrievers[kb_id] = None
-                return None
+                log(f"[model-service] BM25 快照拉取失败（该库本次 BM25 不可用，下次重试）: {e}")
+                return None  # S2：同上，不缓存 None
         # ↑ 小临界区①结束：gen 读 + 快照 get + 开库
-        # 锁外重活：构造 Document 列表 + jieba 分词建索引
+        # 锁外重活：构造 Document 列表 + 分词（S1 缓存命中零分词）+ 建索引
+        t_b = time.perf_counter()
         try:
             from langchain_community.retrievers import BM25Retriever
             from langchain_core.documents import Document
-            docs = [Document(page_content=t, metadata=m or {})
-                    for t, m in zip(results.get("documents", []), results.get("metadatas", [])) if t]
+            from rank_bm25 import BM25Okapi
+            pairs = [(i, t, m or {}) for i, t, m in zip(results.get("ids", []), results.get("documents", []),
+                                                         results.get("metadatas", [])) if t]
+            docs = [Document(page_content=t, metadata=m) for _, t, m in pairs]
             if not docs:
                 # 空库判定也要与失效互斥（小临界区②）：gen 未变才缓存 None
                 with _store_open_lock:
                     if _bm25_gen.get(kb_id, 0) == gen_before:
-                        _bm25_retrievers[kb_id] = None
+                        _bm25_retrievers[kb_id] = None  # 空库：缓存 None 是正确语义
                         return None
                 continue  # 构建期间有写，重试
-            retriever = BM25Retriever.from_documents(
-                docs, k=BM25_POOL_K, preprocess_func=_jieba_tokenize)
+            tokens, misses, t_tok = _bm25_tokens_for(kb_id, pairs)
+            # 与 BM25Retriever.from_documents 等价：它内部同样是对分词结果建 BM25Okapi
+            retriever = BM25Retriever(vectorizer=BM25Okapi(tokens), docs=docs, k=BM25_POOL_K,
+                                     preprocess_func=_jieba_tokenize)
         except Exception as e:
-            log(f"[model-service] BM25 构建失败（该库 BM25 通道降级）: {e}")
-            _bm25_retrievers[kb_id] = None
-            return None
+            log(f"[model-service] BM25 构建失败（该库本次 BM25 不可用，下次重试）: {e}")
+            return None  # S2：不缓存 None
+        t_build = time.perf_counter() - t_b
         # 小临界区②：代际检查+落缓存，与 _invalidate_bm25 的 gen++/pop 互斥
+        t_c = time.perf_counter()
         with _store_open_lock:
+            t_lock2 = time.perf_counter() - t_c
             if _bm25_gen.get(kb_id, 0) != gen_before:
+                log(f"[perf] /bm25 build kb={kb_id} 第{_attempt + 1}次被写打断: 等锁={(t_lock + t_lock2) * 1000:.0f}ms "
+                    f"快照={t_snap * 1000:.0f}ms 建索引={t_build * 1000:.0f}ms 块={len(docs)}")
                 continue  # 构建期间有写，丢弃本次索引重建
             _bm25_retrievers[kb_id] = retriever
             break
     else:
-        log(f"[model-service] BM25 构建 3 次均被写入打断，该库暂降级（下次检索重建）")
+        log(f"[model-service] BM25 构建 3 次均被写入打断，该库本次 BM25 不可用（下次检索重建）")
         return None
     log(f"[model-service] 已构建 BM25 索引: {kb_id} ({len(docs)} 块，服务常驻)")
+    log(f"[perf] /bm25 build kb={kb_id} 第{_attempt + 1}次成功: 等锁={(t_lock + t_lock2) * 1000:.0f}ms "
+        f"快照={t_snap * 1000:.0f}ms 分词={t_tok * 1000:.0f}ms(miss={misses}/{len(docs)}) "
+        f"建索引={t_build * 1000:.0f}ms 总耗时={(time.perf_counter() - t_begin) * 1000:.0f}ms")
+    _save_bm25_tokens(kb_id, misses)
     return retriever
 
 
@@ -482,6 +581,7 @@ class _Handler(BaseHTTPRequestHandler):
                     f"等锁={t_wait * 1000:.0f}ms 持锁={t_hold * 1000:.0f}ms 水位={_gpu_watermark()}")
                 self._json({"scores": scores})
             elif self.path == "/vector_query":
+                t_vq0 = time.perf_counter()  # P0：向量查询耗时入账（此前无埋点）
                 kb_id = validate_kb_id(payload.get("kb_id", ""))
                 collection, col_err = _payload_collection(payload)
                 if collection is None:
@@ -502,6 +602,8 @@ class _Handler(BaseHTTPRequestHandler):
                 except TypeError:
                     # 与会话端旧代码同构：老版本 langchain_chroma 不认 filter 关键字
                     hits = store.similarity_search_by_vector_with_relevance_scores(emb, k=k)
+                log(f"[perf] /vector_query caller={payload.get('caller', 'unknown')} kb={kb_id} k={k} "
+                    f"耗时={(time.perf_counter() - t_vq0) * 1000:.0f}ms n={len(hits)}")
                 self._json({"hits": [[d.page_content, d.metadata, float(s)] for d, s in hits]})
             elif self.path == "/vector_get":
                 kb_id = validate_kb_id(payload.get("kb_id", ""))
@@ -674,11 +776,17 @@ class _Handler(BaseHTTPRequestHandler):
                 if not query:
                     self._json({"error": "query 为空"}, 400)
                     return
+                t0 = time.perf_counter()
                 retriever = _get_bm25(kb_id)
+                t1 = time.perf_counter()
                 if retriever is None:
+                    log(f"[perf] /bm25 caller={payload.get('caller', 'unknown')} kb={kb_id} 503 通道不可用 "
+                        f"取索引={(t1 - t0) * 1000:.0f}ms")
                     self._json({"error": "bm25 unavailable"}, 503)
                     return
                 docs = retriever.invoke(query)[:k]
+                log(f"[perf] /bm25 caller={payload.get('caller', 'unknown')} kb={kb_id} k={k} "
+                    f"取索引={(t1 - t0) * 1000:.0f}ms 查询={(time.perf_counter() - t1) * 1000:.0f}ms")
                 self._json({"docs": [{"page_content": d.page_content,
                                       "metadata": d.metadata} for d in docs]})
             else:
@@ -699,11 +807,42 @@ class _ModelHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = False
 
 
+def _opt_out_power_throttling():
+    """显式退出 Windows 电源节流（EcoQoS）。S4（2026-12-30，诊断见手册 24.3）。
+
+    看门狗计划任务链拉起的后台进程被系统判为后台负载，线程降到能效核低频运行，
+    CPU 侧内核发射开销放大约 5 倍（embed 32→158ms）；节流会被子进程继承，懒重拉
+    的 model_service 同样中招（12-30 实测仍 131~135ms）。进程级状态接口读不到
+    生效态，验收靠 [perf] /embed 的持锁中位回到 <60ms。
+    """
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _State(ctypes.Structure):
+            _fields_ = [("Version", ctypes.c_uint32), ("ControlMask", ctypes.c_uint32),
+                        ("StateMask", ctypes.c_uint32)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        state = _State(1, 0x1, 0)  # Version=1；ControlMask=EXECUTION_SPEED；StateMask=0 即关闭节流
+        if not k32.SetProcessInformation(wintypes.HANDLE(-1), 4,  # 4 = ProcessPowerThrottling
+                                         ctypes.byref(state), ctypes.sizeof(state)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        log("[model-service] 已退出电源节流（EcoQoS off）")
+    except Exception as e:
+        log(f"[model-service] 退出电源节流失败（忽略，embed 维持节流态）: {e}")
+
+
 def main():
     # A0（2026-10-30）：原生崩溃（访问违例等）时打线程栈；stderr 已由 _spawn_service
     # 重定向进 model_service.log。卡死型不归它管（handler 已有异常 log 兜底）
     import faulthandler
     faulthandler.enable()
+    _opt_out_power_throttling()  # S4：进程最早处调用，所有线程（含 jieba 分词）受益
     log(f"[model-service] 启动 {MODEL_SERVICE_HOST}:{MODEL_SERVICE_PORT}")
     httpd = None
     # 绑定失败重试：要么另一实例已在跑（重试耗尽后退出，调用方 ping 命中先来者），

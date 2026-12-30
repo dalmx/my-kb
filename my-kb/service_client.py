@@ -188,7 +188,9 @@ def _call_model(path, payload, timeout=120):
     t0 = time.perf_counter()
     try:
         return _request(path, payload, timeout=timeout)
-    except Exception:
+    except Exception as e:
+        if isinstance(e, urllib.error.HTTPError) and e.code == 503 and path == "/bm25":
+            raise  # S2（2026-12-30）：通道级 503（构建失败/被打断）时服务活着，重拉无意义，否则白等一轮重建
         if time.time() < _ensure_fail_cooldown_until:
             raise
         # A 埋点（2026-11-09）：重拉+重试全程入账——服务瞬断（空闲自杀/被杀）叠加

@@ -55,6 +55,7 @@ class KnowledgeRetriever:
                 "知识库预热中（本地降级路径冷启动约 1~3 分钟），请稍后重试；"
                 "共享服务正常时不走此路径")
         self._reset_section_keys()
+        self._recall_failed, self._recall_failed_reasons = False, []  # S2：本次检索任一召回通道失败→结果头外显 ⚠️（此前 BM25 降级完全静默）
         where = build_where_filter(category=category, module=module, tags=tags, factory=factory)
 
         # 1. 决定检索库
@@ -112,7 +113,8 @@ class KnowledgeRetriever:
                           {"kb_id": kb_id, "category": category, "module": module, "tags": tags})
 
         # 5. 格式化输出（含置信度反馈信号）
-        output = self._format_results(top, used_reranker, queries=[query])
+        output = self._format_results(top, used_reranker, queries=[query],
+                                      recall_failed=self._recall_failed)
         return output, top
 
     # ============ 多查询融合检索（Agentic RAG）============
@@ -130,6 +132,7 @@ class KnowledgeRetriever:
                 "知识库预热中（本地降级路径冷启动约 1~3 分钟），请稍后重试；"
                 "共享服务正常时不走此路径")
         self._reset_section_keys()
+        self._recall_failed, self._recall_failed_reasons = False, []  # S2：本次检索任一召回通道失败→结果头外显 ⚠️（此前 BM25 降级完全静默）
         where = build_where_filter(category=category, module=module, tags=tags, factory=factory)
 
         if kb_id:
@@ -186,7 +189,8 @@ class KnowledgeRetriever:
             self._log_gap(queries, top[0][0],
                           {"kb_id": kb_id, "category": category, "module": module, "tags": tags})
 
-        output = self._format_results(top, used_reranker, queries=queries)
+        output = self._format_results(top, used_reranker, queries=queries,
+                                      recall_failed=self._recall_failed)
         return output, top
 
     def _cross_query_fuse(self, query_hits):
@@ -396,6 +400,8 @@ class KnowledgeRetriever:
         if not hasattr(self, "_recall_failures"):
             self._recall_failures = []
         self._recall_failures.append(str(reason))
+        self._recall_failed = True
+        self._recall_failed_reasons = getattr(self, "_recall_failed_reasons", []) + [str(reason)]  # 跨变体累积（multi 每个变体重置 _recall_failures）
 
     def _hybrid_recall(self, query, target_kbs, n_results, where):
         """混合召回：向量 + BM25，用 RRF 融合。
@@ -586,7 +592,7 @@ class KnowledgeRetriever:
         ranked = sorted(hits, key=_rescore, reverse=True)
         return [(_rescore(item), item[1], item[2]) for item in ranked]
 
-    def _format_results(self, top, used_reranker, queries=None):
+    def _format_results(self, top, used_reranker, queries=None, recall_failed=False):
         """格式化检索结果为文本。兼容 3 元组（单查询）和 4 元组（多查询）。
 
         输出头部带置信度判定（reranker 生效时）：高/中/低三档，
@@ -597,6 +603,8 @@ class KnowledgeRetriever:
         output = []
         if top:
             output.append(self._confidence_header(top[0][0], used_reranker, queries))
+            if recall_failed:
+                output.append(self._recall_warning())
 
         for i, item in enumerate(top, 1):
             score, doc, cur_kb = item[0], item[1], item[2]
@@ -630,6 +638,12 @@ class KnowledgeRetriever:
             output.append(f"{header}\n{meta_line}\n内容:\n{doc.page_content}\n")
 
         return "\n".join(output)
+
+    def _recall_warning(self):
+        """通道部分失败但有结果时的外显标记（S2，2026-12-30）：此前 BM25 降级对调用方完全静默。"""
+        failures = getattr(self, "_recall_failed_reasons", None) or getattr(self, "_recall_failures", []) or []
+        shown = "；".join(failures[:2]) + ("…" if len(failures) > 2 else "")
+        return f"⚠️ 召回通道部分失败（本次结果可能不完整、易漏检，建议稍后重检）：{shown}"
 
     def _confidence_header(self, top1_score, used_reranker, queries):
         """检索反馈信号：置信度判定 + 低置信时的重试建议。
